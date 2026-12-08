@@ -3,6 +3,7 @@ package service
 import (
 	"fmt"
 	"html"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -279,7 +280,7 @@ func renderIndex(owner *dal.Owner, entries []indexEntry) string {
 		if e.NeedCourse != "" {
 			b.WriteString("<span class=\"lock\">⚠ " + html.EscapeString(e.NeedCourse) + "</span>")
 		}
-		b.WriteString("<a href=\"" + html.EscapeString(e.FileName) + "\">" +
+		b.WriteString("<a href=\"" + html.EscapeString(url.PathEscape(e.FileName)) + "\">" +
 			html.EscapeString(e.Title) + "</a><br><span class=\"t\">" +
 			html.EscapeString(e.Time) + " JST")
 		if e.Tag != "" {
