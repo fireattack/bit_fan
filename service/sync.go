@@ -1,0 +1,606 @@
+package service
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"bit_fan/bitfan"
+	"bit_fan/config"
+	"bit_fan/dal"
+	"bit_fan/utils"
+)
+
+// Summary 是一次同步的计数汇总。
+type Summary struct {
+	Owners       int
+	Articles     int
+	NewArticles  int
+	Rooms        int
+	NewContents  int
+	SkippedRooms int
+	// UpgradedCourses 是本次新增的已加入会员等级数（会员等级提升）。
+	UpgradedCourses int
+	// UnlockedArticles 是原本未授权、本轮变成已授权的記事数。
+	UnlockedArticles int
+}
+
+// Syncer 是同步流程的编排者。
+type Syncer struct {
+	Client     *bitfan.Client
+	Downloader *Downloader
+	Log        func(format string, args ...any)
+
+	// Incremental 为 true 时，只有本轮确实有新内容才重新导出 HTML（live 模式用）。
+	Incremental bool
+
+	// Synced 是本次同步成功保存的站点列表（用于结束时展示）。
+	Synced []dal.Owner
+	// Summary 是本次同步的计数。
+	Summary Summary
+}
+
+// Changed 返回本轮是否有新内容。
+func (s *Syncer) Changed() bool {
+	if s.Summary.NewArticles > 0 || s.Summary.NewContents > 0 ||
+		s.Summary.UpgradedCourses > 0 || s.Summary.UnlockedArticles > 0 {
+		return true
+	}
+	return s.Downloader != nil && s.Downloader.Stats.Downloaded > 0
+}
+
+func (s *Syncer) logf(format string, args ...any) {
+	if s.Log != nil {
+		s.Log(format, args...)
+		return
+	}
+	fmt.Printf(format+"\n", args...)
+}
+
+// Run 执行一次完整同步（watch 循环里每轮都会重置计数）。
+func (s *Syncer) Run() error {
+	s.Synced = nil
+	s.Summary = Summary{}
+	if s.Downloader != nil {
+		s.Downloader.Stats = MediaStats{}
+	}
+
+	if err := s.Client.EnsureAuth(); err != nil {
+		return err
+	}
+	user, err := s.Client.CurrentUser()
+	if err != nil {
+		return fmt.Errorf("获取当前用户失败: %w", err)
+	}
+	config.Sess.UserID = fmt.Sprintf("%d", user.ID)
+	config.Sess.Nickname = user.Nickname
+	_ = config.SaveSession()
+	s.logf("当前用户: %s (%s)  代理: %s", user.Nickname, user.ScreenName, config.ProxyDesc())
+
+	owners, err := s.Client.AllFollows()
+	if err != nil {
+		return fmt.Errorf("获取关注列表失败: %w", err)
+	}
+	s.logf("关注站点 %d 个", len(owners))
+
+	for _, fo := range owners {
+		if err := s.syncOwner(fo); err != nil {
+			s.logf("[warn] 同步站点 %s 失败: %v", fo.Name, err)
+		}
+	}
+
+	s.logf("---- 同步完成 ----")
+	s.logf("站点 %d / 記事 %d（新增 %d）/ 聊天室 %d（跳过未授权 %d）/ 新增消息内容 %d",
+		s.Summary.Owners, s.Summary.Articles, s.Summary.NewArticles,
+		s.Summary.Rooms, s.Summary.SkippedRooms, s.Summary.NewContents)
+	if s.Summary.UpgradedCourses > 0 || s.Summary.UnlockedArticles > 0 {
+		s.logf("[note] 会员等级提升 %d 档，新解锁記事 %d 篇（正文与配图已补齐，页面已刷新）",
+			s.Summary.UpgradedCourses, s.Summary.UnlockedArticles)
+	}
+	if s.Downloader != nil {
+		s.logf("媒体: 新下载 %d / 已存在跳过 %d / 失败 %d / fc主副本 %d",
+			s.Downloader.Stats.Downloaded, s.Downloader.Stats.Skipped,
+			s.Downloader.Stats.Failed, s.Downloader.Stats.OwnerCopy)
+		s.logf("媒体目录: %s", s.Downloader.Root)
+		if err := s.exportAll(); err != nil {
+			s.logf("[warn] 导出页面失败: %v", err)
+		}
+	}
+	return nil
+}
+
+// exportAll 重新生成全部 HTML：記事、聊天室预览页、聊天室列表页与总入口。
+// Incremental 模式下本轮没有新内容就跳过（live 模式每几分钟跑一次，避免无谓重写）。
+func (s *Syncer) exportAll() error {
+	if s.Incremental && !s.Changed() {
+		s.logf("本轮无新内容，跳过 HTML 导出")
+		return nil
+	}
+	for i := range s.Synced {
+		owner := &s.Synced[i]
+		if err := s.exportArticles(owner); err != nil {
+			s.logf("  [warn] 导出記事 HTML 失败: %v", err)
+		}
+		rooms, err := dal.ListRooms(owner.Code)
+		if err != nil {
+			s.logf("  [warn] 读取聊天室失败: %v", err)
+		}
+		for j := range rooms {
+			if err := s.exportRoomView(owner, &rooms[j]); err != nil {
+				s.logf("  [warn] 导出聊天预览页失败: %v", err)
+			}
+		}
+		if err := s.exportOwnerIndex(owner); err != nil {
+			s.logf("  [warn] 导出聊天室列表页失败: %v", err)
+		}
+	}
+	return s.exportRootIndex()
+}
+
+// syncOwner 同步单个站点。
+func (s *Syncer) syncOwner(fo bitfan.Owner) error {
+	base, err := s.Client.BaseOwner(fo.Code)
+	if err != nil {
+		return fmt.Errorf("获取站点详情失败: %v", err)
+	}
+
+	owner := &dal.Owner{
+		Code:         fo.Code,
+		FeedOwnerID:  fo.ID,
+		Name:         fo.Name,
+		ThumbnailURL: fo.ThumbnailURL,
+		NowOnAir:     fo.NowOnAirFlag,
+		Followed:     true,
+		SyncedAt:     dal.Now(),
+	}
+	if base.Stock.Code != "" {
+		owner.StockCode = base.Stock.Code
+		owner.StockName = base.Stock.Name
+		owner.OfficialURL = base.Stock.OfficialURL
+		owner.IconURL = base.Stock.IconImage.Best()
+		owner.CoverURL = base.Stock.CoverImage.Best()
+	} else if fo.Stock != nil {
+		owner.StockCode = fo.Stock.Code
+		owner.StockName = fo.Stock.Name
+		owner.OfficialURL = fo.Stock.OfficialURL
+		owner.IconURL = fo.Stock.IconImage.Best()
+		owner.CoverURL = fo.Stock.CoverImage.Best()
+	}
+	if base.Fanclub != nil {
+		owner.FanclubSubdomain = base.Fanclub.SubdomainName
+		owner.FanclubName = base.Fanclub.Name
+	}
+	if owner.Name == "" {
+		owner.Name = owner.StockName
+	}
+	if courses := base.Courses(); len(courses) > 0 {
+		if b, err := json.Marshal(courses); err == nil {
+			owner.CoursesJSON = string(b)
+		}
+	}
+
+	// 目录名保持稳定：已存在则沿用，避免每次同步换目录。
+	owner.DirName = s.ensureOwnerDirName(owner)
+
+	// 会员状态
+	if ms, err := s.Client.Membership(fo.Code); err == nil {
+		if b, err := json.Marshal(ms); err == nil {
+			owner.MembershipJSON = string(b)
+		}
+		courses := make([]dal.MemberCourse, 0, len(ms.MemberCourses()))
+		for _, mc := range ms.MemberCourses() {
+			end := ""
+			if mc.EndDatetime != nil {
+				end = *mc.EndDatetime
+			}
+			courses = append(courses, dal.MemberCourse{
+				DisclosureScopeCode: mc.DisclosureScopeCode,
+				Name:                mc.Name,
+				Tier:                mc.Tier,
+				IsFree:              mc.IsFree,
+				EndDatetime:         end,
+				Image:               mc.Image,
+			})
+		}
+		if added := s.trackMembership(owner.Code, courses); len(added) > 0 {
+			s.Summary.UpgradedCourses += len(added)
+			s.logf("  [note] 会员等级提升：新增 %s —— 重新同步原本无法查看的記事",
+				strings.Join(added, "、"))
+		}
+		if err := dal.SaveMemberCourses(owner.Code, courses); err != nil {
+			s.logf("[warn] 保存会员等级失败: %v", err)
+		}
+	} else {
+		s.logf("[warn] 获取会员状态失败: %v", err)
+	}
+
+	if err := dal.SaveOwner(owner); err != nil {
+		return fmt.Errorf("保存站点失败: %v", err)
+	}
+	s.Summary.Owners++
+	s.Synced = append(s.Synced, *owner)
+	s.logf("== %s  (owner=%s stock=%s fanclub=%s) → %s",
+		owner.Name, owner.Code, owner.StockCode, owner.FanclubSubdomain, owner.DirName)
+
+	s.syncProfileMedia(owner)
+	s.syncArticles(owner)
+	s.syncChatrooms(owner)
+	s.syncBroadcastings(owner)
+	return nil
+}
+
+// trackMembership 把「我已加入的会员等级」快照存进 sync_state，并与上次对比，
+// 返回本次新增的等级名（会员等级提升）。
+// 本地还没有快照时只记录、不视为提升，避免首次同步误报。
+func (s *Syncer) trackMembership(ownerCode string, courses []dal.MemberCourse) []string {
+	key := "member_courses:" + ownerCode
+	now := make([]string, 0, len(courses))
+	names := map[string]string{}
+	for _, c := range courses {
+		if c.DisclosureScopeCode == "" {
+			continue
+		}
+		now = append(now, c.DisclosureScopeCode)
+		name := c.Name
+		if name == "" {
+			name = c.DisclosureScopeCode
+		}
+		names[c.DisclosureScopeCode] = name
+	}
+	sort.Strings(now)
+
+	raw, ok, err := dal.GetState(key)
+	if err != nil {
+		s.logf("  [warn] 读取会员等级快照失败: %v", err)
+		return nil
+	}
+	var prev []string
+	if ok {
+		if err := json.Unmarshal([]byte(raw), &prev); err != nil {
+			prev = nil
+		}
+	}
+	if b, err := json.Marshal(now); err == nil {
+		if err := dal.SetState(key, string(b)); err != nil {
+			s.logf("  [warn] 写入会员等级快照失败: %v", err)
+		}
+	}
+	if !ok {
+		return nil
+	}
+
+	old := make(map[string]bool, len(prev))
+	for _, c := range prev {
+		old[c] = true
+	}
+	var added []string
+	for _, c := range now {
+		if !old[c] {
+			added = append(added, names[c])
+		}
+	}
+	return added
+}
+
+// ensureOwnerDirName 生成（或沿用）站点目录名。
+func (s *Syncer) ensureOwnerDirName(owner *dal.Owner) string {
+	var existing dal.Owner
+	if err := dal.DB().Where("code = ?", owner.Code).First(&existing).Error; err == nil && existing.DirName != "" {
+		return existing.DirName
+	}
+	base := utils.SanitizeName(owner.Name)
+	// 避免与其它站点重名
+	var others []dal.Owner
+	if err := dal.DB().Where("dir_name = ? AND code <> ?", base, owner.Code).Find(&others).Error; err == nil && len(others) > 0 {
+		base = base + "_" + shortCode(owner.Code)
+	}
+	return base
+}
+
+func shortCode(code string) string {
+	if len(code) > 6 {
+		return code[:6]
+	}
+	return code
+}
+
+// syncProfileMedia 下载站点头像与封面。
+func (s *Syncer) syncProfileMedia(owner *dal.Owner) {
+	if s.Downloader == nil {
+		return
+	}
+	now := time.Now()
+	items := []struct {
+		name string
+		url  string
+	}{
+		{"icon", owner.IconURL},
+		{"cover", owner.CoverURL},
+		{"thumbnail", owner.ThumbnailURL},
+	}
+	for _, it := range items {
+		if it.url == "" {
+			continue
+		}
+		if _, err := s.Downloader.Save(MediaRequest{
+			OwnerCode: owner.Code, OwnerDir: owner.DirName,
+			Source: "profile", SourceID: 0, Kind: "image",
+			URL: it.url, Time: now, SubDir: "profile",
+		}); err != nil {
+			s.logf("  [warn] 下载站点图片失败 (%s): %v", it.name, err)
+		}
+	}
+}
+
+var reImgSrc = regexp.MustCompile(`(?i)<img[^>]+src=["']([^"']+)["']`)
+
+// syncArticles 同步記事并下载配图。
+func (s *Syncer) syncArticles(owner *dal.Owner) {
+	limit := config.Sync.ArticleLimit
+	resp, err := s.Client.OwnerContents(owner.Code, limit)
+	if err != nil || len(resp.Contents) == 0 {
+		// 回退到当前用户视角的列表
+		if owner.StockCode != "" {
+			if resp2, err2 := s.Client.FeedContents(owner.StockCode, limit); err2 == nil && len(resp2.Contents) > 0 {
+				resp = resp2
+				err = nil
+			}
+		}
+	}
+	if err != nil {
+		s.logf("  [warn] 获取記事失败: %v", err)
+		return
+	}
+	if len(resp.Contents) == 0 {
+		s.logf("  記事 0 条")
+		return
+	}
+
+	rows := make([]dal.Article, 0, len(resp.Contents))
+	for _, a := range resp.Contents {
+		pubUnix := int64(0)
+		if t, err := utils.ParseTime(a.PublishedAt); err == nil {
+			pubUnix = t.Unix()
+		}
+		rows = append(rows, dal.Article{
+			ID: a.ID, OwnerCode: owner.Code, ViaID: a.ViaID, Via: a.Via, Tag: a.Tag,
+			Title: a.Title, Body: a.Body, SanitizedBody: a.SanitizedBody,
+			ImageURL: a.ImageURL, PublishedAt: a.PublishedAt, PublishedUnix: pubUnix,
+			PermanentURL: a.PermanentURL, DisclosureScopeCode: a.DisclosureScopeCode,
+			Authorized: a.Authorized, ImageDownloadable: a.ImageDownloadable,
+			LikeCount: firstNonZero(a.LikeCount, a.ContentLikeCount), CommentCount: a.CommentCount,
+			RestrictCourseName: a.RestrictCourseName,
+			RawJSON:            string(a.Raw), SyncedAt: dal.Now(),
+		})
+	}
+	ids := make([]int64, 0, len(rows))
+	for _, r := range rows {
+		ids = append(ids, r.ID)
+	}
+	// 必须在保存前读取本地旧状态：SaveArticles 会直接覆盖 authorized 与正文。
+	before, err := dal.LocalArticles(ids)
+	if err != nil {
+		s.logf("  [warn] 读取本地記事状态失败: %v", err)
+		before = map[int64]dal.LocalArticle{}
+	}
+	// 会员降级（或权限临时波动）时，接口会把原本已授权的記事变回未授权、正文清空。
+	// 这里保留本地已抓到的内容，降级不影响已有数据。
+	kept := keepAuthorizedContent(rows, before)
+	if err := dal.SaveArticles(rows); err != nil {
+		s.logf("  [warn] 保存記事失败: %v", err)
+		return
+	}
+	s.Summary.Articles += len(rows)
+
+	for _, id := range ids {
+		if _, ok := before[id]; !ok {
+			s.Summary.NewArticles++
+		}
+	}
+	unlocked := 0
+	for _, a := range resp.Contents {
+		if loc, ok := before[a.ID]; ok && !loc.Authorized && a.Authorized {
+			unlocked++
+		}
+	}
+	s.Summary.UnlockedArticles += unlocked
+
+	skipped := 0
+	for _, a := range resp.Contents {
+		if a.ImageURL == "" {
+			continue
+		}
+		if !a.Authorized && !a.ImageDownloadable {
+			skipped++
+			continue
+		}
+		if s.Downloader == nil {
+			continue
+		}
+		t := utils.ParseTimeOr(a.PublishedAt, time.Now())
+		if _, err := s.Downloader.Save(MediaRequest{
+			OwnerCode: owner.Code, OwnerDir: owner.DirName,
+			Source: "article", SourceID: a.ID, Kind: "image",
+			URL: a.ImageURL, Time: t, SubDir: "articles",
+		}); err != nil {
+			s.logf("  [warn] 下载記事封面失败 (%d): %v", a.ID, err)
+		}
+
+		// 正文里的图片
+		if config.Sync.DownloadArticleBodyImages && a.Body != "" {
+			for _, m := range reImgSrc.FindAllStringSubmatch(a.Body, -1) {
+				src := m[1]
+				if src == "" || strings.HasPrefix(src, "data:") {
+					continue
+				}
+				if _, err := s.Downloader.Save(MediaRequest{
+					OwnerCode: owner.Code, OwnerDir: owner.DirName,
+					Source: "article", SourceID: a.ID, Kind: "image",
+					URL: src, Time: t, SubDir: "articles/body_images",
+				}); err != nil {
+					s.logf("  [warn] 下载记事正文图片失败 (%d): %v", a.ID, err)
+				}
+			}
+		}
+	}
+	s.logf("  記事 %d 条（新增 %d，未授权跳过配图 %d 条）", len(rows), s.Summary.NewArticles, skipped)
+	if unlocked > 0 {
+		s.logf("  [note] 新解锁 %d 篇原本无法查看的記事（会员等级提升）", unlocked)
+	}
+	if kept > 0 {
+		s.logf("  [note] 会员等级下降：%d 篇已抓到的記事内容原样保留", kept)
+	}
+}
+
+// keepAuthorizedContent 在会员降级时保留本地已抓到的正文与授权状态：
+// 接口返回未授权且正文为空时，沿用本地已有的内容，返回被保留的篇数。
+func keepAuthorizedContent(rows []dal.Article, before map[int64]dal.LocalArticle) int {
+	kept := 0
+	for i := range rows {
+		loc, ok := before[rows[i].ID]
+		if !ok || !loc.Authorized || rows[i].Authorized {
+			continue
+		}
+		rows[i].Authorized = true
+		if rows[i].Body == "" {
+			rows[i].Body = loc.Body
+		}
+		if rows[i].SanitizedBody == "" {
+			rows[i].SanitizedBody = loc.SanitizedBody
+		}
+		kept++
+	}
+	return kept
+}
+
+func firstNonZero(values ...int64) int64 {
+	for _, v := range values {
+		if v != 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+// syncChatrooms 同步聊天室与聊天记录。
+func (s *Syncer) syncChatrooms(owner *dal.Owner) {
+	if owner.StockCode == "" {
+		s.logf("  该站点缺少 stock.code，跳过聊天室")
+		return
+	}
+	resp, err := s.Client.Chatrooms(owner.StockCode, false)
+	if err != nil {
+		s.logf("  [warn] 获取聊天室失败: %v", err)
+		return
+	}
+	if len(resp.Chatrooms) == 0 {
+		s.logf("  聊天室 0 个")
+		return
+	}
+
+	for _, r := range resp.Chatrooms {
+		room := &dal.ChatRoom{
+			ID: r.ID, OwnerCode: owner.Code, StockCode: owner.StockCode,
+			Name: r.Name, ChatType: r.ChatType, AgoraChannelName: r.AgoraChannelName,
+			Thumbnail: r.Thumbnail, UnreadCount: r.UnreadCount,
+			LatestReadChatContentID: r.LatestReadChatContentID,
+			DisclosureScopeCode:     r.DisclosureScopeCode,
+			Authorized:              r.Authorized,
+			PostableImage:           r.PostableImage,
+			PostableVideo:           r.PostableVideo,
+			PostableMessage:         r.PostableMessage,
+			Description:             r.Description,
+			RawJSON:                 string(r.Raw),
+			SyncedAt:                dal.Now(),
+		}
+		if r.CourseData != nil {
+			room.CourseName = r.CourseData.Name
+		}
+		room.DirName = s.ensureRoomDirName(room)
+
+		// 保留本地已同步范围
+		if existing, err := dal.GetRoom(room.ID); err == nil && existing != nil {
+			room.MinContentID = existing.MinContentID
+			room.MaxContentID = existing.MaxContentID
+		}
+		if err := dal.SaveChatRoom(room); err != nil {
+			s.logf("  [warn] 保存聊天室失败: %v", err)
+			continue
+		}
+		s.Summary.Rooms++
+
+		if !r.Authorized {
+			s.Summary.SkippedRooms++
+			s.logf("  - 聊天室 %s (id=%d) 未授权，跳过", r.Name, r.ID)
+			continue
+		}
+
+		s.logf("  - 聊天室 %s (id=%d, 未读 %d) 同步中 ...", r.Name, r.ID, r.UnreadCount)
+		newCount, err := s.syncRoomChats(owner, room)
+		if err != nil {
+			s.logf("    [warn] 同步聊天失败: %v", err)
+			continue
+		}
+		s.Summary.NewContents += newCount
+		s.backfillOwnerImages(owner, room)
+		minID, maxID, _ := dal.ContentIDRange(room.ID)
+		s.logf("    新增消息内容 %d 条，本地共 %d 条（content id %d ~ %d）",
+			newCount, countContents(room.ID), minID, maxID)
+	}
+}
+
+func countContents(roomID int64) int64 {
+	var n int64
+	_ = dal.DB().Model(&dal.ChatContent{}).Where("room_id = ?", roomID).Count(&n).Error
+	return n
+}
+
+// ensureRoomDirName 生成（或沿用）聊天室目录名。
+func (s *Syncer) ensureRoomDirName(room *dal.ChatRoom) string {
+	var existing dal.ChatRoom
+	if err := dal.DB().Where("id = ?", room.ID).First(&existing).Error; err == nil && existing.DirName != "" {
+		return existing.DirName
+	}
+	base := utils.SanitizeName(room.Name)
+	var others []dal.ChatRoom
+	if err := dal.DB().Where("dir_name = ? AND id <> ?", base, room.ID).Find(&others).Error; err == nil && len(others) > 0 {
+		base = fmt.Sprintf("%s_%d", base, room.ID)
+	}
+	return base
+}
+
+// syncBroadcastings 记录直播列表（结构未确认，保存原始 JSON）。
+func (s *Syncer) syncBroadcastings(owner *dal.Owner) {
+	if owner.FanclubSubdomain == "" {
+		return
+	}
+	resp, err := s.Client.Broadcastings(owner.FanclubSubdomain, 1, 50)
+	if err != nil {
+		return
+	}
+	now, err := s.Client.NowOnAir(owner.FanclubSubdomain)
+	if err != nil {
+		return
+	}
+	payload := map[string]any{
+		"fetched_at":    time.Now().Format(time.RFC3339),
+		"broadcastings": resp.Broadcastings,
+		"meta":          resp.Meta,
+		"now_on_air":    now.Broadcasting,
+	}
+	if b, err := json.Marshal(payload); err == nil {
+		_ = dal.SetState("broadcastings:"+owner.Code, string(b))
+	}
+	if len(resp.Broadcastings) > 0 {
+		s.logf("  直播 %d 条（原始数据已存入 sync_state）", len(resp.Broadcastings))
+	}
+}
+
+// EnsureMediaRoot 确保媒体根目录存在。
+func EnsureMediaRoot(root string) error {
+	return os.MkdirAll(root, 0o755)
+}

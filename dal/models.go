@@ -1,0 +1,199 @@
+// Package dal 负责 SQLite 存储（schema 与数据访问）。
+package dal
+
+// Owner 是一个关注的站点（fc）。
+type Owner struct {
+	Code             string `gorm:"primaryKey;column:code" json:"code"`
+	FeedOwnerID      int64  `gorm:"column:feed_owner_id" json:"feed_owner_id"`
+	Name             string `gorm:"column:name" json:"name"`
+	StockCode        string `gorm:"column:stock_code;index" json:"stock_code"`
+	StockName        string `gorm:"column:stock_name" json:"stock_name"`
+	FanclubSubdomain string `gorm:"column:fanclub_subdomain;index" json:"fanclub_subdomain"`
+	FanclubName      string `gorm:"column:fanclub_name" json:"fanclub_name"`
+	OfficialURL      string `gorm:"column:official_url" json:"official_url"`
+	ThumbnailURL     string `gorm:"column:thumbnail_url" json:"thumbnail_url"`
+	IconURL          string `gorm:"column:icon_url" json:"icon_url"`
+	CoverURL         string `gorm:"column:cover_url" json:"cover_url"`
+	NowOnAir         bool   `gorm:"column:now_on_air" json:"now_on_air"`
+	Followed         bool   `gorm:"column:followed" json:"followed"`
+	// MembershipJSON 保存会员状态原始 JSON。
+	MembershipJSON string `gorm:"column:membership_json" json:"membership_json"`
+	// CoursesJSON 保存站点会员等级定义原始 JSON。
+	CoursesJSON string `gorm:"column:courses_json" json:"courses_json"`
+	// DirName 是媒体目录里使用的子文件夹名。
+	DirName  string `gorm:"column:dir_name" json:"dir_name"`
+	SyncedAt int64  `gorm:"column:synced_at" json:"synced_at"`
+}
+
+// TableName 指定表名。
+func (Owner) TableName() string { return "owners" }
+
+// MemberCourse 是我已加入的会员等级。
+type MemberCourse struct {
+	OwnerCode           string `gorm:"primaryKey;column:owner_code" json:"owner_code"`
+	DisclosureScopeCode string `gorm:"primaryKey;column:disclosure_scope_code" json:"disclosure_scope_code"`
+	Name                string `gorm:"column:name" json:"name"`
+	Tier                int    `gorm:"column:tier" json:"tier"`
+	IsFree              bool   `gorm:"column:is_free" json:"is_free"`
+	EndDatetime         string `gorm:"column:end_datetime" json:"end_datetime"`
+	Image               string `gorm:"column:image" json:"image"`
+	SyncedAt            int64  `gorm:"column:synced_at" json:"synced_at"`
+}
+
+// TableName 指定表名。
+func (MemberCourse) TableName() string { return "member_courses" }
+
+// Article 是一篇記事。
+type Article struct {
+	ID                  int64  `gorm:"primaryKey;column:id" json:"id"`
+	OwnerCode           string `gorm:"column:owner_code;index" json:"owner_code"`
+	ViaID               string `gorm:"column:via_id;index" json:"via_id"`
+	Via                 string `gorm:"column:via" json:"via"`
+	Tag                 string `gorm:"column:tag" json:"tag"`
+	Title               string `gorm:"column:title" json:"title"`
+	Body                string `gorm:"column:body" json:"body"`
+	SanitizedBody       string `gorm:"column:sanitized_body" json:"sanitized_body"`
+	ImageURL            string `gorm:"column:image_url" json:"image_url"`
+	PublishedAt         string `gorm:"column:published_at" json:"published_at"`
+	PublishedUnix       int64  `gorm:"column:published_unix;index" json:"published_unix"`
+	PermanentURL        string `gorm:"column:permanent_url" json:"permanent_url"`
+	DisclosureScopeCode string `gorm:"column:disclosure_scope_code" json:"disclosure_scope_code"`
+	Authorized          bool   `gorm:"column:authorized" json:"authorized"`
+	ImageDownloadable   bool   `gorm:"column:image_downloadable" json:"image_downloadable"`
+	LikeCount           int64  `gorm:"column:like_count" json:"like_count"`
+	CommentCount        int64  `gorm:"column:comment_count" json:"comment_count"`
+	RestrictCourseName  string `gorm:"column:restrict_course_name" json:"restrict_course_name"`
+	RawJSON             string `gorm:"column:raw_json" json:"raw_json"`
+	SyncedAt            int64  `gorm:"column:synced_at" json:"synced_at"`
+}
+
+// TableName 指定表名。
+func (Article) TableName() string { return "articles" }
+
+// ChatRoom 是一个聊天室。
+type ChatRoom struct {
+	ID                      int64  `gorm:"primaryKey;column:id" json:"id"`
+	OwnerCode               string `gorm:"column:owner_code;index" json:"owner_code"`
+	StockCode               string `gorm:"column:stock_code;index" json:"stock_code"`
+	Name                    string `gorm:"column:name" json:"name"`
+	ChatType                string `gorm:"column:chat_type" json:"chat_type"`
+	AgoraChannelName        string `gorm:"column:agora_channel_name" json:"agora_channel_name"`
+	Thumbnail               string `gorm:"column:thumbnail" json:"thumbnail"`
+	UnreadCount             int64  `gorm:"column:unread_count" json:"unread_count"`
+	LatestReadChatContentID int64  `gorm:"column:latest_read_chat_content_id" json:"latest_read_chat_content_id"`
+	DisclosureScopeCode     string `gorm:"column:disclosure_scope_code" json:"disclosure_scope_code"`
+	Authorized              bool   `gorm:"column:authorized" json:"authorized"`
+	PostableImage           bool   `gorm:"column:postable_image" json:"postable_image"`
+	PostableVideo           bool   `gorm:"column:postable_video" json:"postable_video"`
+	PostableMessage         bool   `gorm:"column:postable_message" json:"postable_message"`
+	Description             string `gorm:"column:description" json:"description"`
+	CourseName              string `gorm:"column:course_name" json:"course_name"`
+	DirName                 string `gorm:"column:dir_name" json:"dir_name"`
+	RawJSON                 string `gorm:"column:raw_json" json:"raw_json"`
+	// MinContentID / MaxContentID 是本地已同步到的 content id 范围。
+	MinContentID int64 `gorm:"column:min_content_id" json:"min_content_id"`
+	MaxContentID int64 `gorm:"column:max_content_id" json:"max_content_id"`
+	SyncedAt     int64 `gorm:"column:synced_at" json:"synced_at"`
+}
+
+// TableName 指定表名。
+func (ChatRoom) TableName() string { return "chatrooms" }
+
+// Chat 是一条消息（聚合）。
+type Chat struct {
+	ID           int64  `gorm:"primaryKey;column:id" json:"id"`
+	RoomID       int64  `gorm:"column:room_id;index" json:"room_id"`
+	OwnerCode    string `gorm:"column:owner_code;index" json:"owner_code"`
+	UserID       int64  `gorm:"column:user_id" json:"user_id"`
+	Nickname     string `gorm:"column:nickname" json:"nickname"`
+	ProfileImage string `gorm:"column:profile_image" json:"profile_image"`
+	Type         string `gorm:"column:type" json:"type"`
+	OwnerFlag    bool   `gorm:"column:owner_flag;index" json:"owner_flag"`
+	OwnFlag      bool   `gorm:"column:own_flag" json:"own_flag"`
+	CreatedAt    string `gorm:"column:created_at" json:"created_at"`
+	CreatedUnix  int64  `gorm:"column:created_unix;index" json:"created_unix"`
+	RawJSON      string `gorm:"column:raw_json" json:"raw_json"`
+}
+
+// TableName 指定表名。
+func (Chat) TableName() string { return "chats" }
+
+// ChatContent 是一条消息内容。
+type ChatContent struct {
+	ID           int64  `gorm:"primaryKey;column:id" json:"id"`
+	ChatID       int64  `gorm:"column:chat_id;index" json:"chat_id"`
+	RoomID       int64  `gorm:"column:room_id;index" json:"room_id"`
+	OwnerCode    string `gorm:"column:owner_code;index" json:"owner_code"`
+	Type         string `gorm:"column:type" json:"type"`
+	Status       string `gorm:"column:status" json:"status"`
+	Body         string `gorm:"column:body" json:"body"`
+	Language     string `gorm:"column:language" json:"language"`
+	ImageURL     string `gorm:"column:image_url" json:"image_url"`
+	ThumbnailURL string `gorm:"column:thumbnail_url" json:"thumbnail_url"`
+	ImageWidth   int    `gorm:"column:image_width" json:"image_width"`
+	ImageHeight  int    `gorm:"column:image_height" json:"image_height"`
+	CreatedAt    string `gorm:"column:created_at" json:"created_at"`
+	CreatedUnix  int64  `gorm:"column:created_unix;index" json:"created_unix"`
+	ReactionJSON string `gorm:"column:reaction_json" json:"reaction_json"`
+	ReplyID      int64  `gorm:"column:reply_id" json:"reply_id"`
+	OwnerFlag    bool   `gorm:"column:owner_flag;index" json:"owner_flag"`
+	RawJSON      string `gorm:"column:raw_json" json:"raw_json"`
+}
+
+// TableName 指定表名。
+func (ChatContent) TableName() string { return "chat_contents" }
+
+// Media 是一个已下载（或待下载）的媒体文件。
+type Media struct {
+	ID        int64  `gorm:"primaryKey;autoIncrement;column:id" json:"id"`
+	OwnerCode string `gorm:"column:owner_code;index" json:"owner_code"`
+	// Source 取值：chat / article / profile。
+	Source   string `gorm:"column:source;index" json:"source"`
+	SourceID int64  `gorm:"column:source_id" json:"source_id"`
+	// Kind 取值：image / audio / movie。
+	Kind string `gorm:"column:kind" json:"kind"`
+	// URLKey 是去掉 query 的 URL，用于去重（S3 预签名每次不同）。
+	URLKey string `gorm:"column:url_key;uniqueIndex:idx_media_key_dir" json:"url_key"`
+	URL    string `gorm:"column:url" json:"url"`
+	// SubDir 是相对媒体根目录的子路径。
+	SubDir   string `gorm:"column:sub_dir;uniqueIndex:idx_media_key_dir" json:"sub_dir"`
+	FileName string `gorm:"column:file_name" json:"file_name"`
+	// LocalPath 是主文件绝对路径；OwnerCopyPath 是 fc 主图片的额外副本。
+	LocalPath     string `gorm:"column:local_path" json:"local_path"`
+	OwnerCopyPath string `gorm:"column:owner_copy_path" json:"owner_copy_path"`
+	Bytes         int64  `gorm:"column:bytes" json:"bytes"`
+	MD5           string `gorm:"column:md5;index" json:"md5"`
+	ContentType   string `gorm:"column:content_type" json:"content_type"`
+	MediaTime     string `gorm:"column:media_time" json:"media_time"`
+	DownloadedAt  int64  `gorm:"column:downloaded_at" json:"downloaded_at"`
+	Error         string `gorm:"column:error" json:"error"`
+}
+
+// TableName 指定表名。
+func (Media) TableName() string { return "media" }
+
+// SyncState 保存同步游标等键值状态。
+type SyncState struct {
+	Key       string `gorm:"primaryKey;column:key" json:"key"`
+	Value     string `gorm:"column:value" json:"value"`
+	UpdatedAt int64  `gorm:"column:updated_at" json:"updated_at"`
+}
+
+// TableName 指定表名。
+func (SyncState) TableName() string { return "sync_state" }
+
+// LocalArticle 是本地已有記事的关键状态，用于防止会员降级冲掉已抓到的内容。
+type LocalArticle struct {
+	Authorized    bool
+	Body          string
+	SanitizedBody string
+}
+
+// AllModels 返回需要迁移的全部表。
+func AllModels() []any {
+	return []any{
+		&Owner{}, &MemberCourse{}, &Article{},
+		&ChatRoom{}, &Chat{}, &ChatContent{},
+		&Media{}, &SyncState{},
+	}
+}
